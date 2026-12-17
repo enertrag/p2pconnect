@@ -34,6 +34,8 @@ class Receiver: NSObject {
     
     var advertiser: MCNearbyServiceAdvertiser?
     var session: MCSession?
+    var serviceId: String?
+    var peerId: MCPeerID?
     
     var progressModel = TransferProgressModel("")
     var progressView: UIViewController?
@@ -55,25 +57,58 @@ class Receiver: NSObject {
     func start(_ serviceId: String) {
         
         CAPLog.print("🐇  Starting advertiser")
-        
-        let peerId = MCPeerID(displayName: UIDevice.current.name)
 
-        session = MCSession(peer: peerId)
-        session!.delegate = self
-        
-        advertiser = MCNearbyServiceAdvertiser(peer: peerId,
-                                                discoveryInfo: nil,
-                                                serviceType: serviceId)
-        advertiser!.delegate = self
-        advertiser!.startAdvertisingPeer()
-        
+        self.serviceId = serviceId
+        self.peerId = MCPeerID(displayName: UIDevice.current.name)
         state = .advertising
-        
+
         numberOfResourcesToReceive = 0
         currentTransferId = ""
         currentResourceNumber = Receiver.NOTHING_RECEIVED
-        
         resources = []
+
+        startAdvertising()
+    }
+
+    private func startAdvertising() {
+        guard let peerId = peerId, let serviceId = serviceId else {
+            return
+        }
+
+        let newSession = MCSession(peer: peerId)
+        newSession.delegate = self
+        session = newSession
+
+        let newAdvertiser = MCNearbyServiceAdvertiser(peer: peerId,
+                                                       discoveryInfo: nil,
+                                                       serviceType: serviceId)
+        newAdvertiser.delegate = self
+        advertiser = newAdvertiser
+        newAdvertiser.startAdvertisingPeer()
+    }
+
+    private func prepareForRetry() {
+        progressObservation?.invalidate()
+        progressObservation = nil
+        resources.forEach { try? FileManager.default.removeItem(at: $0.uri) }
+        resources = []
+        numberOfResourcesToReceive = 0
+        currentResourceNumber = Receiver.NOTHING_RECEIVED
+        currentTransferId = ""
+        state = .advertising
+
+        dismissAdvertiser()
+        let disconnectedSession = session
+        session = nil
+        disconnectedSession?.delegate = nil
+        disconnectedSession?.disconnect()
+
+        DispatchQueue.main.async {
+            self.progressView?.dismiss(animated: true)
+            self.progressView = nil
+        }
+
+        startAdvertising()
     }
     
     func stop() {
@@ -94,8 +129,10 @@ class Receiver: NSObject {
         dismissAdvertiser()
         
         if dismissSession {
-            session?.disconnect()
+            let activeSession = session
             session = nil
+            activeSession?.delegate = nil
+            activeSession?.disconnect()
         }
         
         DispatchQueue.main.async {
@@ -303,15 +340,26 @@ extension Receiver: MCSessionDelegate {
     func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         CAPLog.print("🐇  \(peerID.displayName) didChange state \(state)")
 
+        guard session === self.session else {
+            return
+        }
+
         if state == .notConnected {
-        
-            CAPLog.print("🐇  disconnecting local session")
-            self.session?.disconnect()
-            self.session = nil
+            if self.state == .none {
+                session.delegate = nil
+                self.session = nil
+            } else {
+                CAPLog.print("🐇  resetting receiver to accept retry")
+                prepareForRetry()
+            }
         }
     }
     
     func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
+
+        guard session === self.session else {
+            return
+        }
         
         let input = String(decoding: data, as: UTF8.self)
         
@@ -376,6 +424,10 @@ extension Receiver: MCSessionDelegate {
     
     func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {
 
+        guard session === self.session else {
+            return
+        }
+
         currentResourceNumber += 1
         
         self.updateProgress(title: "📂 \(currentResourceNumber + 1)/\(numberOfResourcesToReceive)", progress: 0.0)
@@ -396,6 +448,10 @@ extension Receiver: MCSessionDelegate {
     }
     
     func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {
+
+        guard session === self.session else {
+            return
+        }
         
         progressObservation?.invalidate()
         progressObservation = nil
@@ -403,7 +459,7 @@ extension Receiver: MCSessionDelegate {
         if let error = error {
             
             CAPLog.print("🐙  transmission error: \(error.localizedDescription)")
-            cleanUp(dismissSession: true)
+            prepareForRetry()
             return
         }
         
